@@ -161,6 +161,9 @@
   per-tool =:timeout= or the ~gptel-tool-call-timeout~ fallback.  Use
   ~gptel-fail-pending-tool-calls~ to recover immediately.  Startup errors
   and late callbacks are also handled safely.
+- MCP tool timeouts and errors raised while starting asynchronous tools
+  now produce tool results instead of leaving the request waiting
+  indefinitely.
 
 - Improved error messages: Curl request failures now include more
   diagnostic information.

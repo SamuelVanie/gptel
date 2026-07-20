@@ -2010,6 +2010,16 @@ state machine cannot be left waiting forever."
                             (gptel-tool-name tool-spec)
                             (error-message-string errdata)))))))))
 
+(defun gptel--call-async-tool (tool-spec callback arg-values)
+  "Call asynchronous TOOL-SPEC with CALLBACK and ARG-VALUES.
+
+Convert errors raised before the asynchronous operation starts into ordinary
+tool results so the request state machine cannot be left waiting forever."
+  (condition-case errdata
+      (apply (gptel-tool-function tool-spec) callback arg-values)
+    (error
+     (funcall callback (mapconcat #'gptel--to-string errdata " ")))))
+
 (defun gptel--handle-tool-use (fsm)
   "Run tool calls captured in FSM, and advance the state machine with the results."
   (when-let* ((info (gptel-fsm-info fsm))
