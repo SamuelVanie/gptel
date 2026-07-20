@@ -841,6 +841,9 @@ Also format the value of OBJ in the transient menu."
     ("T" "Continue tool calls"
      (lambda () (interactive) (gptel--handle-tool-use gptel--fsm-last))
      :if (lambda () (and gptel--fsm-last
+                    (eq (gptel-fsm-state gptel--fsm-last) 'TOOL))))
+    ("F" "Fail pending tool calls" gptel-fail-pending-tool-calls
+     :if (lambda () (and gptel--fsm-last
                     (eq (gptel-fsm-state gptel--fsm-last) 'TOOL))))]]
   [[(gptel-preset
      :transient t

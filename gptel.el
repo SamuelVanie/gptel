@@ -2266,6 +2266,20 @@ NAME and ARG-VALUES are the name and arguments for the call."
                       arg-values " ")
            'font-lock-face 'font-lock-constant-face)))
 
+(defun gptel--cleanup-tool-call-overlay (ov)
+  "Remove tool-call confirmation overlay OV and its previews."
+  (when (and (overlayp ov) (overlay-buffer ov))
+    (with-current-buffer (overlay-buffer ov)
+      (when-let* ((preview-handles (overlay-get ov 'previews)))
+        (dolist (func-to-handle preview-handles)
+          (when (car func-to-handle) (apply func-to-handle))))
+      (dolist (prompt-ov (overlay-get ov 'prompt))
+        (when-let* (((overlay-buffer prompt-ov))
+                    (inhibit-read-only t))
+          (delete-region (overlay-start prompt-ov)
+                         (overlay-end prompt-ov)))))
+    (delete-overlay ov)))
+
 (defun gptel--accept-tool-calls (&optional tool-calls ov)
   "Run pending tool-calls.
 
@@ -2289,17 +2303,7 @@ overlay in the query buffer."
             (propertize ")" 'face 'mode-line-emphasis)))))))
   ;; Clear the overlays first, because we need the buffer to be cleaned up
   ;; before inserting synchronous tool results.
-  (when (and (overlayp ov) (overlay-buffer ov))
-    (with-current-buffer (overlay-buffer ov)
-      (when-let* ((preview-handles (overlay-get ov 'previews)))
-        (dolist (func-to-handle preview-handles)
-          (when (car func-to-handle) (apply func-to-handle))))
-      (dolist (prompt-ov (overlay-get ov 'prompt))
-        (when-let* (((overlay-buffer prompt-ov))
-                    (inhibit-read-only t))
-          (delete-region (overlay-start prompt-ov)
-                         (overlay-end prompt-ov)))))
-    (delete-overlay ov))
+  (gptel--cleanup-tool-call-overlay ov)
   (message "Continuing query...")
   (cl-loop for (tool-spec arg-plist process-tool-result) in tool-calls
            for arg-values = (gptel--map-tool-args tool-spec arg-plist)
@@ -2322,17 +2326,35 @@ OV is the tool call dispatch overlay."
   (gptel--update-status " Tools cancelled" 'error)
   (message (substitute-command-keys
             "Tool calls canceled.  \\[gptel-menu] to continue them!"))
-  (when (and (overlayp ov) (overlay-buffer ov))
-    (with-current-buffer (overlay-buffer ov)
-      (when-let* ((preview-handles (overlay-get ov 'previews)))
-        (dolist (func-to-handle preview-handles)
-          (when (car func-to-handle) (apply func-to-handle))))
-      (dolist (prompt-ov (overlay-get ov 'prompt))
-        (when-let* (((overlay-buffer prompt-ov))
-                    (inhibit-read-only t))
-          (delete-region (overlay-start prompt-ov)
-                         (overlay-end prompt-ov)))))
-    (delete-overlay ov)))
+  (gptel--cleanup-tool-call-overlay ov))
+
+;;;###autoload
+(defun gptel-fail-pending-tool-calls (&optional reason)
+  "Report pending tool calls as failed for REASON and continue the request.
+
+This is an immediate recovery command for a request stuck in the `TOOL' state.
+The model receives an error result for every unresolved call, allowing it to
+retry or choose another approach.  Late callbacks from those tools are ignored."
+  (interactive (list (read-string "Reason: " "Tool call did not complete")))
+  (unless reason (setq reason "Tool call did not complete"))
+  (unless (and (gptel-fsm-p gptel--fsm-last)
+               (eq (gptel-fsm-state gptel--fsm-last) 'TOOL))
+    (user-error "No request is waiting for tool results in this buffer"))
+  (let* ((fsm gptel--fsm-last)
+         (info (gptel-fsm-info fsm))
+         (pending (cl-count-if-not
+                   (lambda (call) (plist-get call :result))
+                   (plist-get info :tool-use))))
+    (when (zerop pending)
+      (user-error "This request has no unresolved tool calls"))
+    ;; Remove any still-visible confirmation UI before inserting results.
+    (with-current-buffer (plist-get info :buffer)
+      (dolist (ov (overlays-in (point-min) (point-max)))
+        (when (eq (overlay-get ov 'info) info)
+          (gptel--cleanup-tool-call-overlay ov))))
+    (gptel--fail-pending-tool-calls fsm reason)
+    (message "Reported %d pending tool call%s as failed; continuing request"
+             pending (if (= pending 1) "" "s"))))
 
 (defun gptel--dispatch-tool-calls (choice)
   "Dispatch on tool-calls with CHOICE."

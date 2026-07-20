@@ -109,47 +109,6 @@ INFO is the query information for the active request."
 (defvar mcp-hub-servers)
 (defvar mcp-server-connections)
 
-(defun gptel-mcp--tool-timeout (server)
-  "Return the tool-call timeout configured for MCP SERVER."
-  (let ((timeout (and (fboundp 'mcp--timeout) (mcp--timeout server))))
-    (when (and (numberp timeout) (> timeout 0)) timeout)))
-
-(defun gptel-mcp--guard-async-tool (tool server)
-  "Ensure asynchronous MCP TOOL from SERVER always calls its callback.
-
-The mcp package uses separate JSON-RPC callbacks for remote errors and local
-timeouts.  Some versions do not install the latter, which otherwise leaves
-gptel waiting indefinitely after JSON-RPC discards the timed-out request."
-  (let ((function (plist-get tool :function))
-        (tool-name (plist-get tool :name))
-        (timeout (gptel-mcp--tool-timeout server)))
-    (when (and function timeout)
-      (plist-put
-       tool :function
-       (lambda (callback &rest args)
-         (let (done timer)
-           (letrec ((finish
-                     (lambda (result)
-                       (unless done
-                         (setq done t)
-                         (when (timerp timer) (cancel-timer timer))
-                         (funcall callback result)))))
-             ;; Start this timer before the mcp package starts its JSON-RPC
-             ;; timeout so this callback cannot be lost at the same deadline.
-             (setq timer
-                   (run-at-time
-                    timeout nil finish
-                    (format "Error: MCP tool %s timed out after %s seconds."
-                            tool-name timeout)))
-             (condition-case errdata
-                 (apply function finish args)
-               (error
-                (funcall finish
-                         (format "Error: MCP tool %s failed: %s"
-                                 tool-name
-                                 (error-message-string errdata)))))))))))
-  tool)
-
 (defun gptel-mcp-connect (&optional servers server-callback interactive)
   "Add gptel tools from MCP servers using the mcp package.
 
@@ -309,7 +268,11 @@ from all connected servers if it is nil."
            (mapcar (lambda (tool-name)
                      (let ((tool (mcp-make-text-tool name tool-name t)))
                        (plist-put tool :category (format "mcp-%s" name))
-                       (gptel-mcp--guard-async-tool tool server)))
+                       (when-let* (((fboundp 'mcp--timeout))
+                                   (timeout (mcp--timeout server))
+                                   ((numberp timeout)))
+                         (plist-put tool :timeout timeout))
+                       tool))
                    tool-names))))
      server-names servers)))
 

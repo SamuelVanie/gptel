@@ -1485,10 +1485,22 @@ a tool, use `gptel-make-tool', which see."
   :group 'gptel
   :type '(repeat gptel-tool))
 
+(defcustom gptel-tool-call-timeout nil
+  "Fallback timeout in seconds for asynchronous tool results.
+
+This applies to tools without their own :timeout value.  When a tool exceeds
+the applicable limit, gptel reports a timeout result to the model and
+continues the request.  A late callback from the tool is ignored.  The
+default nil preserves unlimited waits for existing tools."
+  :group 'gptel
+  :type '(choice (number :tag "Timeout in seconds")
+                 (const :tag "No timeout" nil)))
+
 (cl-defstruct (gptel-tool (:constructor nil)
                           (:constructor gptel--make-tool-internal
                                         (&key function name description args
                                               async category confirm include
+                                              timeout
                                               &allow-other-keys))
                           (:copier gptel--copy-tool))
   "Struct to specify tools for LLMs to run.
@@ -1505,6 +1517,8 @@ feed the LLM the results.  You can add tools via
   (async nil :type boolean :documentation "Whether the function runs asynchronously")
   (category nil :type string :documentation "Use to group tools by purpose")
   (confirm nil :type boolean :documentation "Seek confirmation before running tool?")
+  (timeout nil :type (or number null)
+           :documentation "Seconds to wait for an asynchronous result")
   (include t :type (choice (const :tag "Include call and result" t)
                            (const :tag "Include call only, no result" call)
                            (const :tag "Exclude" nil))
@@ -1633,6 +1647,9 @@ true, the user will be prompted with the proposed tool call, which can
 be examined, accepted, deferred or canceled.  It can also be a function
 that receives the same arguments as FUNCTION and returns true if the
 user should be prompted.
+
+TIMEOUT: Maximum seconds to wait for an asynchronous result.  It
+overrides `gptel-tool-call-timeout' for this tool.
 
 INCLUDE: Whether the tool results should be included as part of
 the LLM output.  This is useful for logging and as context for
@@ -1913,33 +1930,74 @@ TOOL-SPEC is the `gptel-tool' object, and FSM is the request state.
 
 If all pending tool calls in the current request have finished, it
 injects the results into the prompt data and transitions the FSM."
+  ;; A manually failed or timed-out tool may still call back later.
+  (unless (plist-get tool-call :result)
+    (let* ((info (gptel-fsm-info fsm))
+           (tool-result-alist (plist-get info :tool-result))
+           (remaining (cl-loop for call in (plist-get info :tool-use)
+                               count (not (plist-get call :result)))))
+      (let ((result (gptel--to-string result)))
+        ;; FIXME(tool-hooks): If a hook has changed the tool that was called
+        ;; tool-spec needs to be updated.
+        (push (list tool-spec (plist-get tool-call :args) result)
+              tool-result-alist)
+        (plist-put info :tool-result tool-result-alist) ;for the callback
+        ;; NOTE: tool-call is a member of (plist-get info :tool-use), so
+        ;; :tool-use is modified by side effect.
+        (plist-put tool-call :result result)) ;for the LLM
+      ;; All tools have run
+      (when (<= (cl-decf remaining) 0) (gptel--fsm-transition fsm)))))
+
+(defun gptel--fail-pending-tool-calls (fsm reason)
+  "Report unresolved tool calls in FSM as failed because of REASON.
+
+Return the number of tool calls failed.  Results are processed normally so the
+model receives the failures and the request continues."
   (let* ((info (gptel-fsm-info fsm))
-         (tool-result-alist (plist-get info :tool-result))
-         ;; MAYBE(tool-hooks): Use plist-member for valid nil :result?
-         (remaining (cl-loop for call in (plist-get info :tool-use)
-                             count (not (plist-get call :result)))))
-    (let ((result (gptel--to-string result)))
-      ;; FIXME(tool-hooks): If a hook has changed the tool that was called
-      ;; tool-spec needs to be updated.
-      (push (list tool-spec (plist-get tool-call :args) result)
-            tool-result-alist)
-      (plist-put info :tool-result tool-result-alist) ;for the callback
-      ;; NOTE: tool-call is a member of (plist-get info :tool-use), so :tool-use
-      ;; is modified by side effect.
-      ;; FIXME: Make the implicit addition to :tool-use explicit
-      (plist-put tool-call :result result)) ;for the LLM
-    ;; All tools have run
-    (when (<= (cl-decf remaining) 0) (gptel--fsm-transition fsm))))
+         (calls (cl-remove-if (lambda (call) (plist-get call :result))
+                              (plist-get info :tool-use)))
+         (tools (plist-get info :tools)))
+    (dolist (call calls)
+      (let* ((name (plist-get call :name))
+             (tool-spec
+              (or (cl-find name tools :key #'gptel-tool-name :test #'equal)
+                  (gptel--make-tool-internal :name name))))
+        (gptel--process-tool-call
+         fsm tool-spec call
+         (format (concat "Error: Tool '%s' did not return a result and was "
+                         "marked as failed. Reason: %s. The operation may have "
+                         "partially completed; verify its effects before retrying.")
+                 name reason))))
+    (length calls)))
 
 (defun gptel--call-async-tool (tool-spec callback arg-values)
   "Call asynchronous TOOL-SPEC with CALLBACK and ARG-VALUES.
 
-Convert errors raised before the asynchronous operation starts into ordinary
-tool results so the request state machine cannot be left waiting forever."
-  (condition-case errdata
-      (apply (gptel-tool-function tool-spec) callback arg-values)
-    (error
-     (funcall callback (mapconcat #'gptel--to-string errdata " ")))))
+Convert startup errors and timeouts into ordinary tool results so the request
+state machine cannot be left waiting forever."
+  (let (done timer)
+    (let ((timeout (or (gptel-tool-timeout tool-spec)
+                       gptel-tool-call-timeout)))
+      (letrec ((finish
+                 (lambda (result)
+                   (unless done
+                     (setq done t)
+                     (when (timerp timer) (cancel-timer timer))
+                     (funcall callback result)))))
+        (when timeout
+          (setq timer
+                (run-at-time
+                 timeout nil finish
+                 (format "Error: Tool '%s' timed out after %s seconds."
+                         (gptel-tool-name tool-spec)
+                         timeout))))
+        (condition-case errdata
+            (apply (gptel-tool-function tool-spec) finish arg-values)
+          (error
+           (funcall finish
+                    (format "Error: Tool '%s' failed to start: %s"
+                            (gptel-tool-name tool-spec)
+                            (error-message-string errdata)))))))))
 
 (defun gptel--handle-tool-use (fsm)
   "Run tool calls captured in FSM, and advance the state machine with the results."

@@ -156,9 +156,11 @@
 
 ** Notable bug fixes
 
-- MCP tool timeouts and errors raised while starting asynchronous tools
-  now produce tool results instead of leaving the request waiting
-  indefinitely.
+- MCP tools now inherit their connection timeout instead of leaving the
+  request waiting indefinitely.  Other asynchronous tools can use a
+  per-tool =:timeout= or the ~gptel-tool-call-timeout~ fallback.  Use
+  ~gptel-fail-pending-tool-calls~ to recover immediately.  Startup errors
+  and late callbacks are also handled safely.
 
 - Improved error messages: Curl request failures now include more
   diagnostic information.
