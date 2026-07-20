@@ -2298,8 +2298,7 @@ overlay in the query buffer."
            for arg-values = (gptel--map-tool-args tool-spec arg-plist)
            do
            (if (gptel-tool-async tool-spec)
-               (apply (gptel-tool-function tool-spec)
-                      process-tool-result arg-values)
+               (gptel--call-async-tool tool-spec process-tool-result arg-values)
              (let ((result
                     (condition-case errdata
                         (apply (gptel-tool-function tool-spec) arg-values)

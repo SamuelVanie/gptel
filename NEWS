@@ -99,6 +99,10 @@
 
 ** Notable bug fixes
 
+- MCP tool timeouts and errors raised while starting asynchronous tools
+  now produce tool results instead of leaving the request waiting
+  indefinitely.
+
 - Improved error messages: Curl request failures now include more
   diagnostic information.
 
