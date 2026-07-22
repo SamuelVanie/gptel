@@ -1272,6 +1272,17 @@ Return nil if no error occurred."
   (cond ((plistp response) (gptel--parse-response-plist-error response))
         ((arrayp response)
          (cl-some #'gptel--parse-response-plist-error response))))
+
+(defun gptel--http-error-data (response raw-response)
+  "Extract error data from RESPONSE or return RAW-RESPONSE.
+
+RAW-RESPONSE is retained when an HTTP error body is not one of the
+JSON error shapes recognized by `gptel--parse-response-error'."
+  (or (and (not (eq response 'json-read-error))
+           (gptel--parse-response-error response))
+      (and (stringp raw-response)
+           (not (string-blank-p raw-response))
+           (string-trim raw-response))))
 
 ;;; Logging
 
@@ -2828,6 +2839,8 @@ See `gptel-curl--get-response' for its contents.")
              (save-match-data
                (and (string-match "HTTP/[.0-9]+ +\\([0-9]+\\)" http-msg)
                     (match-string 1 http-msg))))
+            (raw-response (buffer-substring-no-properties
+                           url-http-end-of-headers (point-max)))
             (response (progn (goto-char url-http-end-of-headers)
                              (condition-case nil
                                  (gptel--json-read)
@@ -2840,7 +2853,7 @@ See `gptel-curl--get-response' for its contents.")
                          ((not (string-blank-p resp))))
                 (string-trim resp))
               http-status http-msg))
-       ((and-let* ((error-data (gptel--parse-response-error response)))
+       ((and-let* ((error-data (gptel--http-error-data response raw-response)))
           (list nil http-status http-msg error-data)))
        ((eq response 'json-read-error)
         (list nil http-status (concat "(" http-msg ") Malformed JSON in response.") "json-read-error"))
@@ -2851,6 +2864,22 @@ See `gptel-curl--get-response' for its contents.")
 
 
 ;;; Curl request response handling
+
+(defun gptel-curl--response-status (header-size)
+  "Return the final HTTP status and status line before HEADER-SIZE.
+
+Curl can emit more than one header block for proxy negotiation,
+informational responses and redirects.  The final block describes the
+response body."
+  (save-excursion
+    (goto-char (point-min))
+    (let (http-status http-msg)
+      (when (>= header-size (point))
+        (while (re-search-forward
+                "^HTTP/[.0-9]+ +\\([0-9]+\\)[^\r\n]*" header-size t)
+          (setq http-status (match-string 1)
+                http-msg (string-trim (match-string 0)))))
+      (and http-status (list http-status http-msg)))))
 
 (defun gptel-curl--get-config-args (info)
   "Return extra Curl arguments for INFO."
@@ -3051,42 +3080,77 @@ PROCESS and _STATUS are process parameters."
         (exit-status (process-exit-status process)))
     (let* ((fsm (car (alist-get process gptel--request-alist)))
            (info (gptel-fsm-info fsm))
-           (http-status (plist-get info :http-status)))
+           http-status)
       (when gptel-log-level (gptel-curl--log-response proc-buf info)) ;logging
+      ;; The process filter sees the first status line so streaming can start
+      ;; promptly.  At completion, use Curl's header size to select the final
+      ;; status after proxy, informational or redirect headers.
+      (when-let* ((header-size
+                   (with-current-buffer proc-buf
+                     (save-excursion
+                       (goto-char (point-max))
+                       (when (search-backward (plist-get info :uuid) nil t)
+                         (backward-char)
+                         (cdr (read (current-buffer)))))))
+                  (status-data
+                   (with-current-buffer proc-buf
+                     (gptel-curl--response-status header-size))))
+        (plist-put info :http-status (car status-data))
+        (plist-put info :status (cadr status-data)))
+      (setq http-status (plist-get info :http-status))
       (cond
-       ;; Curl exited with a non-zero status: connection-level failure
-       ((not (zerop exit-status))
-        ;; MAYBE: This transition should happen in the process filter, but it's
-        ;; not clear how to reliably detect Curl failure there.
-        (gptel--fsm-transition fsm)     ;Curl failed, WAIT -> TYPE
-        (plist-put info :error
-                   (format "Curl failed with exit code %d. See Curl manpage for details."
-                           exit-status))
-        (plist-put info :status "Curl failure")
-        (with-demoted-errors "gptel callback error: %S"
-          (funcall (plist-get info :callback) nil info)))
-       ;; Finish handling a successful streaming response
-       ((member http-status '("200" "100"))
-        (with-demoted-errors "gptel callback error: %S"
-          (funcall (plist-get info :callback) t info)))
        ;; Capture error message from HTTP error response
-       (t
+       ((and http-status (not (member http-status '("200" "100"))))
         (with-current-buffer proc-buf
           (goto-char (point-max))
           (if (not (search-backward (plist-get info :uuid) nil t))
               (plist-put info :error "Could not parse Curl response")
-            (backward-char)
-            (pcase-let* ((`(,_ . ,header-size) (read (current-buffer)))
-                         (response (progn (goto-char header-size)
-                                          (condition-case nil (gptel--json-read)
-                                            (error 'json-read-error))))
-                         (error-data (gptel--parse-response-error response)))
-              (cond
-               (error-data
-                (plist-put info :error error-data))
-               ((eq response 'json-read-error)
-                (plist-put info :error "Malformed JSON in response."))
-               (t (plist-put info :error "Could not parse HTTP response."))))))
+            (let ((response-end (1- (point))))
+              (backward-char)
+              (pcase-let* ((`(,_ . ,header-size) (read (current-buffer)))
+                           (raw-response
+                            (buffer-substring-no-properties header-size response-end))
+                           (response (progn (goto-char header-size)
+                                            (condition-case nil (gptel--json-read)
+                                              (error 'json-read-error))))
+                           (error-data
+                            (gptel--http-error-data response raw-response)))
+                (cond
+                 (error-data
+                  (plist-put info :error error-data))
+                 ((eq response 'json-read-error)
+                  (plist-put info :error "Malformed JSON in response."))
+                 (t (plist-put info :error "Could not parse HTTP response.")))))))
+        ;; Unlike successful streaming responses, HTTP failures have not yet
+        ;; entered TYPE: wait until the complete error body is available.
+        (when (eq (gptel-fsm-state fsm) 'WAIT)
+          (gptel--fsm-transition fsm))
+        (with-demoted-errors "gptel callback error: %S"
+          (funcall (plist-get info :callback) nil info)))
+       ;; No HTTP failure was received: this is a transport-level failure.
+       ((not (zerop exit-status))
+        ;; MAYBE: This transition should happen in the process filter, but it's
+        ;; not clear how to reliably detect Curl failure there.
+        (when (eq (gptel-fsm-state fsm) 'WAIT)
+          (gptel--fsm-transition fsm))
+        (plist-put info :error
+                   (format "Curl exited with code %d. See Curl manpage for details."
+                           exit-status))
+        (plist-put info :status "Transport failure")
+        (with-demoted-errors "gptel callback error: %S"
+          (funcall (plist-get info :callback) nil info)))
+       ;; Finish handling a successful streaming response
+       ((member http-status '("200" "100"))
+        (when (eq (gptel-fsm-state fsm) 'WAIT)
+          (gptel--fsm-transition fsm))
+        (with-demoted-errors "gptel callback error: %S"
+          (funcall (plist-get info :callback) t info)))
+       ;; Curl completed but did not produce a recognizable HTTP response.
+       (t
+        (when (eq (gptel-fsm-state fsm) 'WAIT)
+          (gptel--fsm-transition fsm))
+        (plist-put info :error "Could not parse HTTP response.")
+        (plist-put info :status "Request failure")
         (with-demoted-errors "gptel callback error: %S"
           (funcall (plist-get info :callback) nil info))))
       (gptel--fsm-transition fsm))      ; Move to next state
@@ -3121,7 +3185,10 @@ Run the response callback with any completed chunks in OUTPUT."
                               (match-string 1 http-msg)))))
             (plist-put proc-info :http-status http-status)
             (plist-put proc-info :status (string-trim http-msg))
-            (gptel--fsm-transition fsm)))) ;Response started, WAIT -> TYPE
+            ;; Error responses are handled by the sentinel after their full
+            ;; body has arrived, so the error is present before TYPE advances.
+            (when (member http-status '("200" "100"))
+              (gptel--fsm-transition fsm))))) ;Response started, WAIT -> TYPE
 
       (when-let* ((http-msg (plist-get proc-info :status))
                   (http-status (plist-get proc-info :http-status)))
@@ -3208,38 +3275,44 @@ PROCESS and _STATUS are process parameters."
                 (proc-callback (plist-get proc-info :callback)))
       (when gptel-log-level (gptel-curl--log-response proc-buf proc-info)) ;logging
       (let ((exit-status (process-exit-status process)))
-        (if (zerop exit-status)
-            (pcase-let ((`(,response ,http-status ,http-msg ,error)
-                         (with-current-buffer proc-buf
-                           (gptel-curl--parse-response proc-info))))
-              (plist-put proc-info :http-status http-status)
-              (plist-put proc-info :status http-msg)
-              (gptel--fsm-transition fsm) ;WAIT -> TYPE
-              (when error (plist-put proc-info :error error))
-              ;; Look for a reasoning block
-              (if (and (stringp response) (string-match-p "^\\s-*<think>" response))
-                  (when-let* ((idx (string-search "</think>" response)))
-                    (with-demoted-errors "gptel callback error: %S"
-                      (funcall proc-callback
-                               (cons 'reasoning (substring response nil (+ idx 8)))
-                               proc-info))
-                    (setq response
-                          (string-trim-left (substring response (+ idx 8)))))
-                (when-let* ((reasoning (plist-get proc-info :reasoning))
-                            ((stringp reasoning)))
-                  (funcall proc-callback (cons 'reasoning reasoning) proc-info)))
-              ;; Call callback with response text
-              (when (or response (not (member http-status '("200" "100"))))
-                (with-demoted-errors "gptel callback error: %S"
-                  (funcall proc-callback response proc-info))))
-          ;; Curl exited with a non-zero status: connection-level failure
-          (plist-put proc-info :error
-                     (format "Curl failed with exit code %d. See Curl manpage for details."
-                             exit-status))
-          (plist-put proc-info :status "Curl failure")
-          (gptel--fsm-transition fsm)   ;WAIT -> TYPE
-          (with-demoted-errors "gptel callback error: %S"
-            (funcall proc-callback nil proc-info))))
+        (pcase-let ((`(,response ,http-status ,http-msg ,error)
+                     (with-current-buffer proc-buf
+                       (gptel-curl--parse-response proc-info))))
+          ;; An explicit HTTP failure is authoritative even when Curl also
+          ;; exits non-zero.  Reserve transport failures for requests without
+          ;; an HTTP error response.
+          (if (or (zerop exit-status)
+                  (and http-status
+                       (not (member http-status '("200" "100")))))
+              (progn
+                (plist-put proc-info :http-status http-status)
+                (plist-put proc-info :status http-msg)
+                (gptel--fsm-transition fsm) ;WAIT -> TYPE
+                (when error (plist-put proc-info :error error))
+                ;; Look for a reasoning block
+                (if (and (stringp response) (string-match-p "^\\s-*<think>" response))
+                    (when-let* ((idx (string-search "</think>" response)))
+                      (with-demoted-errors "gptel callback error: %S"
+                        (funcall proc-callback
+                                 (cons 'reasoning (substring response nil (+ idx 8)))
+                                 proc-info))
+                      (setq response
+                            (string-trim-left (substring response (+ idx 8)))))
+                  (when-let* ((reasoning (plist-get proc-info :reasoning))
+                              ((stringp reasoning)))
+                    (funcall proc-callback (cons 'reasoning reasoning) proc-info)))
+                ;; Call callback with response text
+                (when (or response (not (member http-status '("200" "100"))))
+                  (with-demoted-errors "gptel callback error: %S"
+                    (funcall proc-callback response proc-info))))
+            ;; No HTTP failure was received: this is a transport-level failure.
+            (plist-put proc-info :error
+                       (format "Curl exited with code %d. See Curl manpage for details."
+                               exit-status))
+            (plist-put proc-info :status "Transport failure")
+            (gptel--fsm-transition fsm) ;WAIT -> TYPE
+            (with-demoted-errors "gptel callback error: %S"
+              (funcall proc-callback nil proc-info)))))
       (gptel--fsm-transition fsm))      ;TYPE -> next
     (setf (alist-get process gptel--request-alist nil 'remove) nil)
     (kill-buffer proc-buf)))
@@ -3252,37 +3325,36 @@ PROC-INFO is a plist with contextual information."
     (goto-char (point-max))
     (if (not (search-backward uuid nil t))
         (list nil nil nil "Could not parse curl response.")
-      (backward-char)
-      (pcase-let* ((`(,_ . ,header-size) (read (current-buffer))))
-        (goto-char (point-min))
-        (if-let* ((http-msg (string-trim
-                             (buffer-substring (line-beginning-position)
-                                               (line-end-position))))
-                  (http-status
-                   (save-match-data
-                     (and (string-match "HTTP/[.0-9]+ +\\([0-9]+\\)" http-msg)
-                          (match-string 1 http-msg))))
-                  (response (progn (goto-char header-size)
-                                   (condition-case nil
-                                       (gptel--json-read)
-                                     (error 'json-read-error)))))
-            (cond
-             ;; FIXME Handle the case where HTTP 100 is followed by HTTP (not 200) BUG #194
-             ((member http-status '("200" "100"))
-              (list (and-let* ((resp (gptel--parse-response
-                                      (plist-get proc-info :backend) response proc-info))
-                               ((not (string-blank-p resp))))
-                      (string-trim resp))
-                    http-status http-msg))
-             ((and-let* ((error-data (gptel--parse-response-error response)))
-                (list nil http-status http-msg error-data)))
-             ((eq response 'json-read-error)
-              (list nil http-status (concat "(" http-msg ") Malformed JSON in response.")
-                    "Malformed JSON in response"))
-             (t (list nil http-status (concat "(" http-msg ") Could not parse HTTP response.")
-                      "Could not parse HTTP response.")))
-          (list nil http-status (concat "(" http-msg ") Could not parse HTTP response.")
-                "Could not parse HTTP response."))))))
+      (let ((response-end (1- (point))))
+        (backward-char)
+        (pcase-let* ((`(,_ . ,header-size) (read (current-buffer))))
+          (goto-char (point-min))
+          (if-let* ((status-data (gptel-curl--response-status header-size))
+                    (http-status (car status-data))
+                    (http-msg (cadr status-data))
+                    (raw-response
+                     (buffer-substring-no-properties header-size response-end))
+                    (response (progn (goto-char header-size)
+                                     (condition-case nil
+                                         (gptel--json-read)
+                                       (error 'json-read-error)))))
+              (cond
+               ((member http-status '("200" "100"))
+                (list (and-let* ((resp (gptel--parse-response
+                                        (plist-get proc-info :backend) response proc-info))
+                                 ((not (string-blank-p resp))))
+                        (string-trim resp))
+                      http-status http-msg))
+               ((and-let* ((error-data
+                            (gptel--http-error-data response raw-response)))
+                  (list nil http-status http-msg error-data)))
+               ((eq response 'json-read-error)
+                (list nil http-status (concat "(" http-msg ") Malformed JSON in response.")
+                      "Malformed JSON in response"))
+               (t (list nil http-status (concat "(" http-msg ") Could not parse HTTP response.")
+                        "Could not parse HTTP response.")))
+            (list nil http-status (concat "(" http-msg ") Could not parse HTTP response.")
+                  "Could not parse HTTP response.")))))))
 
 (provide 'gptel-request)
 ;;; gptel-request.el ends here
