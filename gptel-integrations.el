@@ -97,15 +97,14 @@ INFO is the query information for the active request."
                 90 t))))
 
 ;;;; MCP integration - requires the mcp package
-(declare-function mcp-hub-get-all-tool "mcp-hub")
-(declare-function mcp-hub-get-servers "mcp-hub")
-(declare-function mcp-hub-start-all-server "mcp-hub")
-(declare-function mcp-stop-server "mcp")
-(declare-function mcp-hub "mcp-hub")
-(declare-function mcp--status "mcp-hub")
-(declare-function mcp--timeout "mcp")
-(declare-function mcp--tools "mcp-hub")
-(declare-function mcp-make-text-tool "mcp-hub")
+(declare-function mcp-hub-get-all-tool "ext:mcp-hub")
+(declare-function mcp-hub-get-servers "ext:mcp-hub")
+(declare-function mcp-hub-start-all-server "ext:mcp-hub")
+(declare-function mcp-stop-server "ext:mcp")
+(declare-function mcp-hub "ext:mcp-hub")
+(declare-function mcp--status "ext:mcp-hub")
+(declare-function mcp--tools "ext:mcp-hub")
+(declare-function mcp-make-text-tool "ext:mcp-hub")
 (defvar mcp-hub-servers)
 (defvar mcp-server-connections)
 
