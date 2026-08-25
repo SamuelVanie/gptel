@@ -312,7 +312,6 @@ from all connected servers if it is nil."
                                    (timeout (mcp--timeout server))
                                    ((numberp timeout)))
                          (plist-put tool :timeout timeout))
-                       tool))
                        (gptel-mcp--guard-async-tool tool server)))
                    tool-names))))
      server-names servers)))
