@@ -223,10 +223,10 @@ Mutate state INFO with response metadata."
 (cl-defmethod gptel--request-data ((backend gptel-anthropic) prompts)
   "JSON encode PROMPTS for sending to the Anthropic API for BACKEND."
   (let ((prompts-plist
-         `( :model ,(gptel--model-name gptel-model)
-            :stream ,(or gptel-stream :json-false)
-            :max_tokens ,(or gptel-max-tokens 4096)
-            :messages [,@prompts]))
+         (list :model (gptel--model-name gptel-model)
+               :stream (or gptel-stream :json-false)
+               :max_tokens (or gptel-max-tokens 64000)
+               :messages `[,@prompts]))
         (cachep (and (or (eq gptel-cache t) (memq 'system gptel-cache))
                      (gptel--model-capable-p 'cache))))
     (when gptel-system-prompt
@@ -613,6 +613,14 @@ Media files, if present, are placed in `gptel-context'."
       :input-cost 3
       :output-cost 15
       :cutoff-date "2025-03")
+     (claude-fable-5-1
+      :description "Most capable model for complex reasoning and advanced coding"
+      :capabilities (media tool-use cache)
+      :mime-types ("image/jpeg" "image/png" "image/gif" "image/webp" "application/pdf")
+      :context-window 1000
+      :input-cost 10
+      :output-cost 50
+      :cutoff-date "2026-06")
      (claude-fable-5
       :description "Most capable model for complex reasoning and advanced coding"
       :capabilities (media tool-use cache)
